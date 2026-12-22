@@ -138,9 +138,9 @@ class StrategyConfig:
 
     # Live execution & L2-aware chunking
     poll_interval_sec: int = 60
-    chunk_notional_usd: float = 1200.0  # Reduces L2 slippage & clears min_fills organically
+    chunk_notional_usd: float = 500.0  # Matches Kraken 1m volume_cap; flat 10 bps fee
     chunk_spacing_sec: float = 3.5
-    max_chunks_per_order: int = 10
+    max_chunks_per_order: int = 20
     user_agent: str = "KestrelQuantDesk/1.0 (+https://predicted.gg)"
 
     @property

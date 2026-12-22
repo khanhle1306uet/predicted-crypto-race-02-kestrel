@@ -106,7 +106,7 @@ class LiveBot:
             else:
                 pos = self.positions[sym]
                 pos.qty = float(vp["qty"])
-                avg_px = float(vp.get("avg_entry_price") or 0.0)
+                avg_px = float(vp.get("avg_cost") or vp.get("avg_entry_price") or 0.0)
                 if avg_px > 0 and not pos.breakeven_armed:
                     pos.entry_price = avg_px
 
@@ -114,7 +114,7 @@ class LiveBot:
             if sym in self.positions:
                 continue
             qty = float(vp.get("qty") or 0.0)
-            entry = float(vp.get("avg_entry_price") or cur_prices.get(sym) or 0.0)
+            entry = float(vp.get("avg_cost") or vp.get("avg_entry_price") or cur_prices.get(sym) or 0.0)
             if qty > 0 and entry > 0:
                 stop_px = entry * (1.0 - self.cfg.t1h_stop_pct)
                 self.positions[sym] = ManagedPosition(

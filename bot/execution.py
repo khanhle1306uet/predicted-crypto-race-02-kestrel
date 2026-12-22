@@ -60,6 +60,25 @@ def make_client_order_id(commit8: str, seq: int) -> str:
     return f"mf1.{commit8.lower()}.{seq}"
 
 
+class OrderRefusedError(RuntimeError):
+    """Structured HTTP refusal returned by predicted.gg (e.g. volume_cap)."""
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        reason: str,
+        details: dict[str, Any],
+        message: str,
+    ) -> None:
+        self.status_code = status_code
+        self.code = code
+        self.reason = reason
+        self.details = details
+        self.message = message
+        super().__init__(f"HTTP {status_code} {code} ({reason}): {message}")
+
+
 class PredictedGGAdapter:
     """REST execution adapter for predicted.gg (crypto spot only)."""
 
@@ -112,8 +131,24 @@ class PredictedGGAdapter:
                     raw = resp.read().decode("utf-8")
                     return json.loads(raw) if raw.strip() else {}
             except HTTPError as exc:
-                body = exc.read().decode("utf-8", errors="replace")[:400]
-                last_err = RuntimeError(f"HTTP {exc.code} {method} {path}: {body}")
+                body = exc.read().decode("utf-8", errors="replace")[:600]
+                parsed_err: dict[str, Any] | None = None
+                try:
+                    doc = json.loads(body)
+                    if isinstance(doc, dict) and (doc.get("code") or doc.get("details")):
+                        parsed_err = doc
+                except json.JSONDecodeError:
+                    pass
+                if parsed_err is not None and exc.code == 422:
+                    details = parsed_err.get("details") if isinstance(parsed_err.get("details"), dict) else {}
+                    raise OrderRefusedError(
+                        status_code=exc.code,
+                        code=str(parsed_err.get("code") or "order_refused"),
+                        reason=str(details.get("reason") or ""),
+                        details=details,
+                        message=str(parsed_err.get("message") or body[:300]),
+                    ) from exc
+                last_err = RuntimeError(f"HTTP {exc.code} {method} {path}: {body[:400]}")
                 if exc.code in (429, 500, 502, 503, 504) and attempt < retries - 1:
                     time.sleep(1.0 * (attempt + 1))
                     continue
@@ -197,8 +232,9 @@ class PredictedGGAdapter:
         total_qty: float | None = None,
         total_notional: float | None = None,
         ref_price: float = 0.0,
+        volume_cap_retry_sleep_sec: float = 4.0,
     ) -> list[dict[str, Any]]:
-        """Execute a spot crypto market order in L2-friendly chunks tagged mf1.<commit8>.<n>."""
+        """Execute a spot crypto market order in L2-friendly chunks with adaptive volume_cap downsizing."""
         if side not in ("buy", "sell"):
             raise ValueError(f"Invalid side: {side}")
         spec = self.get_instrument(symbol)
@@ -206,82 +242,125 @@ class PredictedGGAdapter:
             raise RuntimeError(f"Symbol {symbol} is not tradable on predicted.gg crypto")
 
         results: list[dict[str, Any]] = []
+        base_chunk_usd = max(100.0, self.cfg.chunk_notional_usd)
+        max_orders = max(1, self.cfg.max_chunks_per_order)
+        orders_placed = 0
+
         if side == "buy":
             if total_notional is None or total_notional <= 0:
                 return results
-            est_qty = total_notional / ref_price if ref_price > 0 else 0.0
-            if ref_price > 0 and Decimal(f"{est_qty:.12f}") < spec.min_qty:
-                return results
-            n_chunks = max(
-                1,
-                min(self.cfg.max_chunks_per_order, math.ceil(total_notional / max(100.0, self.cfg.chunk_notional_usd))),
-            )
-            chunk_usd = total_notional / n_chunks
-            if ref_price > 0:
-                while n_chunks > 1 and Decimal(f"{(chunk_usd / ref_price):.12f}") < spec.min_qty:
-                    n_chunks -= 1
-                    chunk_usd = total_notional / n_chunks
+            remaining_usd = float(total_notional)
+            min_usd = max(10.0, float(spec.min_qty) * ref_price) if ref_price > 0 else 10.0
 
-            for idx in range(n_chunks):
-                cid = self._next_cid()
-                payload: dict[str, Any] = {
-                    "client_order_id": cid,
-                    "symbol": symbol,
-                    "asset_class": "crypto",
-                    "side": "buy",
-                    "type": "market",
-                    "notional": f"{chunk_usd:.2f}",
-                    "time_in_force": "gtc",
-                }
-                if self.dry_run:
-                    results.append({"dry_run": True, "request": payload})
-                else:
-                    resp = self._request("POST", "/v1/orders", payload=payload)
-                    results.append(resp)
-                    if idx < n_chunks - 1 and self.cfg.chunk_spacing_sec > 0:
-                        time.sleep(self.cfg.chunk_spacing_sec)
+            while remaining_usd >= min_usd and orders_placed < max_orders:
+                chunk_usd = min(remaining_usd, base_chunk_usd)
+                retries_left = 3
+                filled_this_slice = False
+                while retries_left > 0 and chunk_usd >= min_usd:
+                    cid = self._next_cid()
+                    payload: dict[str, Any] = {
+                        "client_order_id": cid,
+                        "symbol": symbol,
+                        "asset_class": "crypto",
+                        "side": "buy",
+                        "type": "market",
+                        "notional": f"{chunk_usd:.2f}",
+                        "time_in_force": "gtc",
+                    }
+                    if self.dry_run:
+                        results.append({"dry_run": True, "request": payload})
+                        filled_this_slice = True
+                        break
+                    try:
+                        resp = self._request("POST", "/v1/orders", payload=payload)
+                        results.append(resp)
+                        filled_this_slice = True
+                        break
+                    except OrderRefusedError as exc:
+                        if exc.reason != "volume_cap":
+                            if results:
+                                return results
+                            raise
+                        raw_max = exc.details.get("max_qty")
+                        max_qty = float(raw_max) if raw_max is not None else 0.0
+                        if max_qty <= 0 or ref_price <= 0:
+                            return results
+                        capped_usd = max_qty * 0.85 * ref_price
+                        if capped_usd < min_usd or Decimal(f"{(max_qty * 0.85):.12f}") < spec.min_qty:
+                            return results
+                        chunk_usd = min(chunk_usd, capped_usd)
+                        retries_left -= 1
+                        if volume_cap_retry_sleep_sec > 0:
+                            time.sleep(volume_cap_retry_sleep_sec)
+
+                if not filled_this_slice:
+                    break
+                orders_placed += 1
+                remaining_usd -= chunk_usd
+                if not self.dry_run and remaining_usd >= min_usd and orders_placed < max_orders and self.cfg.chunk_spacing_sec > 0:
+                    time.sleep(self.cfg.chunk_spacing_sec)
         else:
             if total_qty is None or total_qty <= 0:
                 return results
-            rounded_total = spec.round_qty(total_qty)
-            if rounded_total < spec.min_qty:
+            remaining = spec.round_qty(total_qty)
+            if remaining < spec.min_qty:
                 return results
-            est_notional = float(rounded_total) * ref_price if ref_price > 0 else 0.0
-            n_chunks = (
-                max(
-                    1,
-                    min(self.cfg.max_chunks_per_order, math.ceil(est_notional / max(100.0, self.cfg.chunk_notional_usd))),
-                )
-                if est_notional > 0
-                else 1
+            chunk_qty_cap = (
+                spec.round_qty(base_chunk_usd / ref_price)
+                if ref_price > 0
+                else remaining
             )
-            remaining = rounded_total
-            while n_chunks > 1 and (remaining / n_chunks) < spec.min_qty:
-                n_chunks -= 1
+            if chunk_qty_cap < spec.min_qty:
+                chunk_qty_cap = remaining
 
-            for idx in range(n_chunks):
-                qty_chunk = remaining if idx == n_chunks - 1 else spec.round_qty(float(remaining) / (n_chunks - idx))
+            while remaining >= spec.min_qty and orders_placed < max_orders:
+                qty_chunk = remaining if remaining <= chunk_qty_cap else chunk_qty_cap
                 if qty_chunk < spec.min_qty:
-                    if idx == n_chunks - 1:
+                    break
+                retries_left = 3
+                filled_this_slice = False
+                while retries_left > 0 and qty_chunk >= spec.min_qty:
+                    cid = self._next_cid()
+                    payload = {
+                        "client_order_id": cid,
+                        "symbol": symbol,
+                        "asset_class": "crypto",
+                        "side": "sell",
+                        "type": "market",
+                        "qty": spec.format_qty(float(qty_chunk)),
+                        "time_in_force": "gtc",
+                    }
+                    if self.dry_run:
+                        results.append({"dry_run": True, "request": payload})
+                        filled_this_slice = True
                         break
-                    continue
+                    try:
+                        resp = self._request("POST", "/v1/orders", payload=payload)
+                        results.append(resp)
+                        filled_this_slice = True
+                        break
+                    except OrderRefusedError as exc:
+                        if exc.reason != "volume_cap":
+                            if results:
+                                return results
+                            raise
+                        raw_max = exc.details.get("max_qty")
+                        max_qty = float(raw_max) if raw_max is not None else 0.0
+                        if max_qty <= 0:
+                            return results
+                        capped_qty = spec.round_qty(max_qty * 0.85)
+                        if capped_qty < spec.min_qty:
+                            return results
+                        qty_chunk = min(qty_chunk, capped_qty)
+                        retries_left -= 1
+                        if volume_cap_retry_sleep_sec > 0:
+                            time.sleep(volume_cap_retry_sleep_sec)
+
+                if not filled_this_slice:
+                    break
+                orders_placed += 1
                 remaining -= qty_chunk
-                cid = self._next_cid()
-                payload = {
-                    "client_order_id": cid,
-                    "symbol": symbol,
-                    "asset_class": "crypto",
-                    "side": "sell",
-                    "type": "market",
-                    "qty": spec.format_qty(float(qty_chunk)),
-                    "time_in_force": "gtc",
-                }
-                if self.dry_run:
-                    results.append({"dry_run": True, "request": payload})
-                else:
-                    resp = self._request("POST", "/v1/orders", payload=payload)
-                    results.append(resp)
-                    if idx < n_chunks - 1 and self.cfg.chunk_spacing_sec > 0:
-                        time.sleep(self.cfg.chunk_spacing_sec)
+                if not self.dry_run and remaining >= spec.min_qty and orders_placed < max_orders and self.cfg.chunk_spacing_sec > 0:
+                    time.sleep(self.cfg.chunk_spacing_sec)
 
         return results

@@ -13,7 +13,7 @@ import tempfile
 import unittest
 
 from bot.config import StrategyConfig
-from bot.execution import InstrumentSpec, make_client_order_id
+from bot.execution import InstrumentSpec, OrderRefusedError, PredictedGGAdapter, make_client_order_id
 from bot.indicators import Candle, compute_mppm, ema, rsi
 from bot.risk import ManagedPosition, PortfolioGuardState, compute_position_notional, evaluate_exit
 from bot.strategies import RegimeSnapshot, SignalCandidate, evaluate_rsi_mr_4h, evaluate_trend_1h, evaluate_tsmom_daily
@@ -57,6 +57,32 @@ class TestRiskAndExecution(unittest.TestCase):
         spec = InstrumentSpec("BTC-USD", Decimal("0.00006"), Decimal("0.00000001"), Decimal("0.1"))
         self.assertEqual(spec.format_qty(0.123456789), "0.12345678")
         self.assertEqual(spec.format_price(45812.37), "45812.3")
+
+    def test_volume_cap_adaptive_downsizing(self) -> None:
+        cfg = StrategyConfig(chunk_notional_usd=1000.0, chunk_spacing_sec=0.0, max_chunks_per_order=10)
+        adapter = PredictedGGAdapter("https://api.predicted.gg", "k", "abcd1234", "h", cfg, pathlib.Path("unused.json"))
+        adapter._instruments["BTC-USD"] = InstrumentSpec("BTC-USD", Decimal("0.00006"), Decimal("0.00000001"), Decimal("0.1"))
+
+        calls: list[dict[str, object]] = []
+        refused_once = {"buy": False, "sell": False}
+
+        def fake_request(method: str, path: str, payload=None, retries: int = 3, auth: bool = True):
+            assert payload is not None
+            side = str(payload["side"])
+            if not refused_once[side]:
+                refused_once[side] = True
+                raise OrderRefusedError(422, "order_refused", "volume_cap", {"max_qty": "0.01"}, "cap")
+            calls.append(dict(payload))
+            return {"order": {"status": "accepted"}, "receipt": {"order_id": f"ord_{len(calls)}"}}
+
+        adapter._request = fake_request  # type: ignore[method-assign]
+        buy_res = adapter.place_market_order_chunked("BTC-USD", "buy", total_notional=1000.0, ref_price=50000.0, volume_cap_retry_sleep_sec=0.0)
+        self.assertGreaterEqual(len(buy_res), 2)
+        self.assertLessEqual(float(calls[0]["notional"]), 500.0)  # 0.01 * 0.85 * 50000 = 425
+
+        sell_res = adapter.place_market_order_chunked("BTC-USD", "sell", total_qty=0.02, ref_price=50000.0, volume_cap_retry_sleep_sec=0.0)
+        self.assertGreaterEqual(len(sell_res), 2)
+        self.assertLessEqual(float(sell_res[0]["request"]["qty"]) if "request" in sell_res[0] else float(calls[-2]["qty"]), 0.01)
 
     def test_drawdown_guard_and_profit_lock(self) -> None:
         cfg = StrategyConfig(daily_drawdown_limit_pct=0.008, profit_lock_activate_pct=0.002, profit_lock_giveback_frac=0.40)

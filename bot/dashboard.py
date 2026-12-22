@@ -72,8 +72,9 @@ def render_dashboard(root: pathlib.Path) -> str:
             if pos:
                 lines.append("Open Positions:")
                 for sym, p in sorted(pos.items()):
+                    avg_px = p.get("avg_cost") or p.get("avg_entry_price")
                     lines.append(
-                        f"  {sym:10s} qty={p.get('qty')} avg={p.get('avg_entry_price')} "
+                        f"  {sym:10s} qty={p.get('qty')} avg={avg_px} "
                         f"mark={p.get('mark_price')} uPnL=${float(p.get('unrealized_pnl', 0)):+,.2f}"
                     )
         except Exception as exc:
