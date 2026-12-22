@@ -1,0 +1,16 @@
+# Secrets and local environment
+.env
+.env.*
+*.key
+*.pem
+makefun-keypair.json
+
+# Runtime state, logs, caches, datasets
+state/
+logs/
+data/
+__pycache__/
+*.py[cod]
+*.tar.gz
+*.tgz
+.pytest_cache/
